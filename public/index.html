@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Календарне планування — спеціальна школа</title>
+<style>
+:root{font-family:Arial,sans-serif;color:#1f2937;background:#f3f6fb}*{box-sizing:border-box}body{margin:0}.wrap{max-width:1100px;margin:24px auto;padding:0 16px}.card{background:white;border-radius:14px;padding:22px;margin-bottom:18px;box-shadow:0 4px 18px #13294b12}h1{margin-top:0;color:#163a65}h2{font-size:20px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px}label{display:block;font-weight:600;font-size:14px}input,select,textarea{width:100%;margin-top:7px;padding:10px;border:1px solid #cbd5e1;border-radius:8px;font:inherit}textarea{min-height:110px;resize:vertical}.btn{border:0;border-radius:8px;padding:11px 16px;background:#1769aa;color:#fff;font-weight:700;cursor:pointer;margin:6px 6px 0 0}.btn.secondary{background:#526477}.btn:disabled{opacity:.5}.muted{color:#64748b;font-size:13px}.status{margin-top:12px;white-space:pre-wrap}.table-wrap{overflow:auto}table{border-collapse:collapse;width:100%;margin-top:14px}th,td{border:1px solid #cbd5e1;padding:8px;text-align:left}th{background:#eaf1f8}td input{margin:0;min-width:100px}.topic{min-width:260px}.hidden{display:none}.notice{background:#fff8df;padding:12px;border-radius:8px}.actions{display:flex;flex-wrap:wrap;gap:6px}
+</style>
+</head>
+<body>
+<div class="wrap">
+<div class="card">
+<h1>Календарно-тематичне планування</h1>
+<p>Для спеціальних шкіл. Завантажте повну навчальну програму або вставте її текст. Для І семестру система має залишити наступний матеріал для ІІ семестру.</p>
+<div class="notice">Порада: якщо плануєте ІІ семестр як продовження, збережіть перший семестр у JSON або скопіюйте його дані у поле «Планування І семестру». Завантажені файли обробляються на сервері лише для створення планування.</div>
+</div>
+<form id="form" class="card">
+<h2>1. Навчальна програма</h2>
+<div class="grid">
+<label>Завантажити PDF, Word (.docx) або TXT<input type="file" id="programFile" name="programFile" accept=".pdf,.docx,.txt"></label>
+<label>Або вставте скопійований текст<textarea id="programText" placeholder="Вставте текст навчальної програми..."></textarea></label>
+</div>
+<h2>2. Параметри планування</h2>
+<div class="grid">
+<label>Предмет<input id="subject" required placeholder="Наприклад, математика"></label>
+<label>Клас<input id="grade" required placeholder="Наприклад, 2 клас"></label>
+<label>Навчальний рік<input id="year" required placeholder="2026–2027"></label>
+<label>Період<select id="period" required><option value="Весь навчальний рік">Весь навчальний рік</option><option value="І семестр">І семестр</option><option value="ІІ семестр">ІІ семестр</option></select></label>
+<label>Годин на тиждень<input id="hoursPerWeek" type="number" min="1" max="40" required value="4"></label>
+<label>Початок періоду<input id="startDate" type="date" required></label>
+<label>Кінець періоду<input id="endDate" type="date" required></label>
+<label>Дні проведення уроків<input id="lessonDays" required placeholder="Понеділок, середа, п’ятниця"></label>
+<label>Канікули та дні без уроків<textarea id="holidays" placeholder="Наприклад: 26.10.2026–01.11.2026; 28.12.2026–10.01.2027"></textarea></label>
+<label>Остання фактично пройдена тема (для ІІ семестру)<input id="lastCoveredTopic" placeholder="Необов’язково"></label>
+</div>
+<label style="margin-top:14px">Планування І семестру для продовження на ІІ семестр<textarea id="semester1Plan" placeholder="Вставте сюди теми І семестру, якщо створюєте продовження на ІІ семестр"></textarea></label>
+<div class="actions"><button class="btn" type="submit" id="generate">Створити планування</button><button class="btn secondary" type="button" id="saveJson">Зберегти планування (JSON)</button><label class="btn secondary" style="display:inline-block">Відкрити збережене JSON<input id="loadJson" type="file" accept=".json" style="display:none"></label></div>
+<div id="status" class="status" role="status"></div>
+</form>
+<section id="resultCard" class="card hidden">
+<h2>3. Редагування готового планування</h2>
+<p class="muted">Натисніть на клітинку, щоб змінити тему, години або дату. Кнопки нижче дозволяють додати чи видалити рядок.</p>
+<div class="actions"><button class="btn secondary" id="addRow" type="button">Додати урок</button><button class="btn secondary" id="export" type="button">Завантажити Word (.docx)</button></div>
+<div class="table-wrap"><table id="table"><thead><tr><th>№ з/п</th><th>Тема</th><th>Кількість годин</th><th>Дата</th><th>Дія</th></tr></thead><tbody></tbody></table></div>
+<p id="summary" class="muted"></p>
+</section>
+</div>
+<script>
+let plan = null;
+const $ = id => document.getElementById(id);
+const status = message => $('status').textContent = message;
+const dayNames = ['Неділя','Понеділок','Вівторок','Середа','Четвер','П’ятниця','Субота'];
+function render(){
+ if(!plan) return;
+ $('resultCard').classList.remove('hidden');
+ const tbody=$('table').querySelector('tbody'); tbody.innerHTML='';
+ plan.lessons.forEach((lesson,i)=>{
+  const tr=document.createElement('tr');
+  tr.innerHTML=`<td>${i+1}</td><td><input class="topic" aria-label="Тема"></td><td><input type="number" min="1" class="hours" aria-label="Кількість годин"></td><td><input type="date" class="date" aria-label="Дата"></td><td><button class="btn secondary delete" type="button">Видалити</button></td>`;
+  tr.querySelector('.topic').value=lesson.topic||'';
+  tr.querySelector('.hours').value=lesson.hours||1;
+  tr.querySelector('.date').value=lesson.date||'';
+  tr.querySelector('.topic').addEventListener('input',e=>{lesson.topic=e.target.value;updateSummary()});
+  tr.querySelector('.hours').addEventListener('input',e=>{lesson.hours=Math.max(1,Number(e.target.value)||1);updateSummary()});
+  tr.querySelector('.date').addEventListener('input',e=>lesson.date=e.target.value);
+  tr.querySelector('.delete').addEventListener('click',()=>{plan.lessons.splice(i,1);renumber();render()});
+  tbody.appendChild(tr);
+ });
+ updateSummary();
+}
+function renumber(){plan.lessons.forEach((x,i)=>x.number=i+1);plan.totalHours=plan.lessons.reduce((s,x)=>s+(Number(x.hours)||1),0)}
+function updateSummary(){renumber();$('summary').textContent=`Уроків у таблиці: ${plan.lessons.length}. Загальна кількість годин: ${plan.totalHours}.`;}
+$('form').addEventListener('submit',async e=>{
+ e.preventDefault(); status('Створюю планування. Це може тривати до кількох хвилин…'); $('generate').disabled=true;
+ try{
+  const fd=new FormData();
+  ['programFile','programText','subject','grade','year','period','hoursPerWeek','startDate','endDate','lessonDays','holidays','semester1Plan','lastCoveredTopic'].forEach(id=>{
+   if(id==='programFile'){if($(id).files[0])fd.append('programFile',$(id).files[0]);}
+   else fd.append(id,$(id).value);
+  });
+  const r=await fetch('/api/generate',{method:'POST',body:fd}); const data=await r.json();
+  if(!r.ok) throw new Error((data.error||'Помилка')+(data.details?'\n'+data.details:''));
+  plan=data; render();
+  status((data.warnings||[]).join('\n') || 'Планування створено. Перевірте теми, дати та кількість годин перед використанням.');
+ }catch(err){status('Помилка: '+err.message)}finally{$('generate').disabled=false}
+});
+$('addRow').addEventListener('click',()=>{if(!plan)return;plan.lessons.push({number:plan.lessons.length+1,topic:'Нова тема',hours:1,date:''});render()});
+$('export').addEventListener('click',async()=>{
+ if(!plan)return; updateSummary();
+ try{const r=await fetch('/api/export-docx',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(plan)});
+ if(!r.ok){const d=await r.json();throw new Error(d.error||'Експорт не вдався')}
+ const blob=await r.blob();const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='kalendarne-planuvannia.docx';a.click();URL.revokeObjectURL(url);
+ }catch(e){status('Помилка експорту: '+e.message)}
+});
+$('saveJson').addEventListener('click',()=>{if(!plan)return;const blob=new Blob([JSON.stringify(plan,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='planuvannia.json';a.click();URL.revokeObjectURL(url)});
+$('loadJson').addEventListener('change',async e=>{const f=e.target.files[0];if(!f)return;try{plan=JSON.parse(await f.text());if(!Array.isArray(plan.lessons))throw new Error('Файл не схожий на планування');render();status('Збережене планування відкрито.')}catch(err){status('Не вдалося відкрити файл: '+err.message)}});
+</script>
+</body></html>
