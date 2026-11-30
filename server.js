@@ -1,9 +1,11 @@
+
 'use strict';
 
 const express = require('express');
 const multer = require('multer');
 const mammoth = require('mammoth');
 const pdfParse = require('pdf-parse');
+
 const {
   Document,
   Packer,
@@ -20,9 +22,17 @@ const {
 const app = express();
 
 const PORT = Number(process.env.PORT) || 10000;
-const GEMINI_API_KEY = String(process.env.GEMINI_API_KEY || '').trim();
-const GEMINI_MODEL = String(
+
+const GEMINI_API_KEY = String(
+  process.env.GEMINI_API_KEY || ''
+).trim();
+
+const PRIMARY_MODEL = String(
   process.env.GEMINI_MODEL || 'gemini-3.8-flash'
+).trim();
+
+const FALLBACK_MODEL = String(
+  process.env.GEMINI_FALLBACK_MODEL || 'gemini-3.5-flash-lite'
 ).trim();
 
 const GEMINI_ENDPOINT =
@@ -51,17 +61,15 @@ const upload = multer({
       return cb(null, true);
     }
 
-    cb(
-      new Error(
-        'Підтримуються лише PDF, DOCX та TXT. Для DOC скопіюйте текст у поле.'
-      )
-    );
+    cb(new Error(
+      'Підтримуються лише PDF, DOCX та TXT. Для DOC скопіюйте текст у поле.'
+    ));
   }
 });
 
-// --------------------------------------------------
+// ==================================================
 // ДОПОМІЖНІ ФУНКЦІЇ
-// --------------------------------------------------
+// ==================================================
 
 function cleanText(value) {
   return String(value || '')
@@ -95,9 +103,9 @@ async function extractText(file) {
   return cleanText(file.buffer.toString('utf8'));
 }
 
-// --------------------------------------------------
-// СХЕМА JSON ДЛЯ GEMINI
-// --------------------------------------------------
+// ==================================================
+// СХЕМА JSON
+// ==================================================
 
 const RESPONSE_SCHEMA = {
   type: 'object',
@@ -169,26 +177,52 @@ const RESPONSE_SCHEMA = {
   ]
 };
 
-// --------------------------------------------------
-// GEMINI INTERACTIONS API
-// --------------------------------------------------
+// ==================================================
+// ВИТЯГУВАННЯ ТЕКСТУ З ВІДПОВІДІ GEMINI
+// ==================================================
 
-async function callGemini(prompt) {
-  if (!GEMINI_API_KEY) {
-    const error = new Error(
-      'На сервері не задано GEMINI_API_KEY. Перевірте Environment у Render.'
-    );
-
-    error.status = 500;
-    throw error;
+function getOutputText(payload) {
+  if (
+    typeof payload.output_text === 'string' &&
+    payload.output_text.trim()
+  ) {
+    return payload.output_text.trim();
   }
 
+  let output = '';
+
+  if (Array.isArray(payload.steps)) {
+    for (const step of payload.steps) {
+      if (
+        step.type === 'model_output' &&
+        Array.isArray(step.content)
+      ) {
+        for (const item of step.content) {
+          if (
+            item.type === 'text' &&
+            typeof item.text === 'string'
+          ) {
+            output += item.text;
+          }
+        }
+      }
+    }
+  }
+
+  return output.trim();
+}
+
+// ==================================================
+// ЗАПИТ ДО ОДНІЄЇ МОДЕЛІ
+// ==================================================
+
+async function callOneModel(model, prompt) {
   let lastError;
 
   for (let attempt = 1; attempt <= MAX_RETRIES; attempt++) {
     try {
       console.log(
-        `[GEMINI] Модель: ${GEMINI_MODEL}. Спроба ${attempt}/${MAX_RETRIES}`
+        `[GEMINI] ${model}: спроба ${attempt}/${MAX_RETRIES}`
       );
 
       const response = await fetch(GEMINI_ENDPOINT, {
@@ -200,10 +234,8 @@ async function callGemini(prompt) {
         },
 
         body: JSON.stringify({
-          model: GEMINI_MODEL,
-
+          model: model,
           input: prompt,
-
           store: false,
 
           response_format: {
@@ -224,7 +256,7 @@ async function callGemini(prompt) {
         payload = JSON.parse(raw);
       } catch {
         payload = {
-          raw
+          raw: raw
         };
       }
 
@@ -235,100 +267,144 @@ async function callGemini(prompt) {
           `Gemini HTTP ${response.status}`;
 
         const error = new Error(message);
-
         error.status = response.status;
 
-        const temporary =
-          response.status === 408 ||
-          response.status === 429 ||
-          response.status === 500 ||
-          response.status === 502 ||
-          response.status === 503 ||
-          response.status === 504;
+        const temporaryStatuses = [
+          408, 429, 500, 502, 503, 504
+        ];
 
-        if (!temporary) {
-          throw error;
-        }
+        error.temporary =
+          temporaryStatuses.includes(response.status);
 
-        lastError = error;
-
-        if (attempt < MAX_RETRIES) {
-          const delay = attempt * 5000;
-
-          console.log(
-            `[GEMINI] Тимчасова помилка ${response.status}. Повтор через ${delay / 1000} сек.`
-          );
-
-          await sleep(delay);
-          continue;
-        }
+        // 404 може означати, що модель недоступна
+        // для цього облікового запису.
+        error.modelUnavailable =
+          response.status === 404;
 
         throw error;
       }
 
-      // Новий формат Interactions API
-      let outputText = '';
+      const output = getOutputText(payload);
 
-      if (typeof payload.output_text === 'string') {
-        outputText = payload.output_text;
-      }
-
-      // Запасний спосіб отримання тексту зі steps
-      if (!outputText && Array.isArray(payload.steps)) {
-        for (const step of payload.steps) {
-          if (
-            step.type === 'model_output' &&
-            Array.isArray(step.content)
-          ) {
-            outputText += step.content
-              .filter(item => item.type === 'text')
-              .map(item => item.text || '')
-              .join('');
-          }
-        }
-      }
-
-      if (!outputText.trim()) {
+      if (!output) {
         throw new Error(
-          'Gemini повернув порожню відповідь. Спробуйте ще раз.'
+          'Gemini повернув порожню відповідь.'
         );
       }
 
-      return outputText.trim();
+      console.log(`[GEMINI] Успішна відповідь від ${model}`);
+
+      return output;
 
     } catch (error) {
       lastError = error;
 
       const temporary =
+        error.temporary ||
         error.name === 'TimeoutError' ||
-        error.name === 'AbortError' ||
-        error.status === 408 ||
-        error.status === 429 ||
-        error.status === 500 ||
-        error.status === 502 ||
-        error.status === 503 ||
-        error.status === 504;
+        error.name === 'AbortError';
 
-      if (!temporary || attempt >= MAX_RETRIES) {
+      // Якщо модель не знайдена, одразу переходимо
+      // до резервної моделі.
+      if (error.modelUnavailable) {
         throw error;
       }
 
-      const delay = attempt * 5000;
+      // Неправильний запит, ключ або права доступу:
+      // повторення не допоможе.
+      if (!temporary) {
+        throw error;
+      }
 
-      console.log(
-        `[GEMINI] Помилка: ${error.message}. Повтор через ${delay / 1000} сек.`
-      );
+      if (attempt < MAX_RETRIES) {
+        const delay = attempt * 5000;
 
-      await sleep(delay);
+        console.log(
+          `[GEMINI] Тимчасова помилка. Повтор через ${delay / 1000} сек.`
+        );
+
+        await sleep(delay);
+      }
     }
   }
 
-  throw lastError || new Error('Не вдалося отримати відповідь Gemini.');
+  throw lastError || new Error(
+    `Модель ${model} не відповідає.`
+  );
 }
 
-// --------------------------------------------------
-// ОБРОБКА JSON
-// --------------------------------------------------
+// ==================================================
+// ОСНОВНИЙ ЗАПИТ З РЕЗЕРВНОЮ МОДЕЛЛЮ
+// ==================================================
+
+async function callGemini(prompt) {
+  if (!GEMINI_API_KEY) {
+    const error = new Error(
+      'Не задано GEMINI_API_KEY у налаштуваннях Render.'
+    );
+
+    error.status = 500;
+    throw error;
+  }
+
+  const models = [
+    PRIMARY_MODEL,
+    FALLBACK_MODEL
+  ].filter((model, index, arr) => {
+    return model && arr.indexOf(model) === index;
+  });
+
+  let lastError;
+
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
+
+    try {
+      console.log(
+        `[GEMINI] Запускаємо модель: ${model}`
+      );
+
+      const answer = await callOneModel(
+        model,
+        prompt
+      );
+
+      return answer;
+
+    } catch (error) {
+      lastError = error;
+
+      console.error(
+        `[GEMINI] Модель ${model} не спрацювала:`,
+        error.message
+      );
+
+      const hasFallback = i < models.length - 1;
+
+      const canSwitch =
+        error.temporary ||
+        error.modelUnavailable ||
+        error.name === 'TimeoutError' ||
+        error.name === 'AbortError';
+
+      if (!hasFallback || !canSwitch) {
+        throw error;
+      }
+
+      console.log(
+        `[GEMINI] Перемикаємося на резервну модель: ${models[i + 1]}`
+      );
+    }
+  }
+
+  throw lastError || new Error(
+    'Усі моделі Gemini недоступні.'
+  );
+}
+
+// ==================================================
+// ПАРСИНГ JSON
+// ==================================================
 
 function parseJson(text) {
   const cleaned = String(text || '')
@@ -344,7 +420,9 @@ function parseJson(text) {
   const end = cleaned.lastIndexOf('}');
 
   if (start >= 0 && end > start) {
-    return JSON.parse(cleaned.slice(start, end + 1));
+    return JSON.parse(
+      cleaned.slice(start, end + 1)
+    );
   }
 
   throw new Error(
@@ -352,9 +430,9 @@ function parseJson(text) {
   );
 }
 
-// --------------------------------------------------
+// ==================================================
 // СТВОРЕННЯ КАЛЕНДАРНОГО ПЛАНУВАННЯ
-// --------------------------------------------------
+// ==================================================
 
 app.post(
   '/api/generate',
@@ -381,13 +459,23 @@ app.post(
       const grade = cleanText(req.body.grade);
       const year = cleanText(req.body.year);
       const period = cleanText(req.body.period);
-      const hoursPerWeek = Number(req.body.hoursPerWeek);
+
+      const hoursPerWeek = Number(
+        req.body.hoursPerWeek
+      );
+
       const startDate = cleanText(req.body.startDate);
       const endDate = cleanText(req.body.endDate);
       const lessonDays = cleanText(req.body.lessonDays);
       const holidays = cleanText(req.body.holidays);
-      const semester1Plan = cleanText(req.body.semester1Plan);
-      const lastCoveredTopic = cleanText(req.body.lastCoveredTopic);
+
+      const semester1Plan = cleanText(
+        req.body.semester1Plan
+      );
+
+      const lastCoveredTopic = cleanText(
+        req.body.lastCoveredTopic
+      );
 
       if (
         !subject ||
@@ -456,9 +544,12 @@ ${programText}
 12. Не створюй порожніх тем і не повторюй однакові теми без потреби.
 `;
 
-      console.log('[GENERATE] Початок створення планування');
+      console.log(
+        '[GENERATE] Початок створення планування'
+      );
 
       const answer = await callGemini(prompt);
+
       const result = parseJson(answer);
 
       if (
@@ -474,9 +565,19 @@ ${programText}
       result.lessons = result.lessons
         .map((row, index) => ({
           number: index + 1,
-          topic: String(row.topic || '').trim(),
-          hours: Math.max(1, Math.round(Number(row.hours) || 1)),
-          date: /^\d{4}-\d{2}-\d{2}$/.test(String(row.date || ''))
+
+          topic: String(
+            row.topic || ''
+          ).trim(),
+
+          hours: Math.max(
+            1,
+            Math.round(Number(row.hours) || 1)
+          ),
+
+          date: /^\d{4}-\d{2}-\d{2}$/.test(
+            String(row.date || '')
+          )
             ? String(row.date)
             : ''
         }))
@@ -489,7 +590,8 @@ ${programText}
       }
 
       result.title =
-        result.title || 'Календарно-тематичне планування';
+        result.title ||
+        'Календарно-тематичне планування';
 
       result.subject = subject;
       result.grade = grade;
@@ -513,19 +615,36 @@ ${programText}
       res.json(result);
 
     } catch (error) {
-      console.error('[GENERATE ERROR]', error);
+      console.error(
+        '[GENERATE ERROR]',
+        error
+      );
+
+      let message = error.message ||
+        'Невідома помилка.';
+
+      if (
+        error.temporary ||
+        error.status === 429 ||
+        error.status === 503 ||
+        error.status === 504
+      ) {
+        message =
+          'Основна та резервна моделі Gemini тимчасово перевантажені. Спробуйте ще раз пізніше. Деталі: ' +
+          message;
+      }
 
       res.status(error.status || 500).json({
         error: 'Не вдалося створити календарне планування.',
-        details: error.message || 'Невідома помилка.'
+        details: message
       });
     }
   }
 );
 
-// --------------------------------------------------
+// ==================================================
 // ЕКСПОРТ У WORD
-// --------------------------------------------------
+// ==================================================
 
 app.post('/api/export-docx', async (req, res) => {
   try {
@@ -552,7 +671,7 @@ app.post('/api/export-docx', async (req, res) => {
             new Paragraph({
               children: [
                 new TextRun({
-                  text,
+                  text: text,
                   bold: true
                 })
               ]
@@ -566,28 +685,30 @@ app.post('/api/export-docx', async (req, res) => {
       )
     });
 
-    const rows = data.lessons.map((lesson, index) => {
-      const values = [
-        String(index + 1),
-        String(lesson.topic || ''),
-        String(lesson.hours || 1),
-        String(lesson.date || '')
-      ];
+    const rows = data.lessons.map(
+      (lesson, index) => {
+        const values = [
+          String(index + 1),
+          String(lesson.topic || ''),
+          String(lesson.hours || 1),
+          String(lesson.date || '')
+        ];
 
-      return new TableRow({
-        children: values.map(text =>
-          new TableCell({
-            children: [
-              new Paragraph(text)
-            ],
-            width: {
-              size: 25,
-              type: WidthType.PERCENTAGE
-            }
-          })
-        )
-      });
-    });
+        return new TableRow({
+          children: values.map(text =>
+            new TableCell({
+              children: [
+                new Paragraph(text)
+              ],
+              width: {
+                size: 25,
+                type: WidthType.PERCENTAGE
+              }
+            })
+          )
+        });
+      }
+    );
 
     const doc = new Document({
       sections: [
@@ -595,7 +716,8 @@ app.post('/api/export-docx', async (req, res) => {
           children: [
             new Paragraph({
               text: String(
-                data.title || 'Календарно-тематичне планування'
+                data.title ||
+                'Календарно-тематичне планування'
               ),
               heading: HeadingLevel.HEADING_1,
               alignment: AlignmentType.CENTER
@@ -648,7 +770,10 @@ app.post('/api/export-docx', async (req, res) => {
     res.send(buffer);
 
   } catch (error) {
-    console.error('[EXPORT ERROR]', error);
+    console.error(
+      '[EXPORT ERROR]',
+      error
+    );
 
     res.status(500).json({
       error: 'Не вдалося створити Word-файл.',
@@ -657,36 +782,52 @@ app.post('/api/export-docx', async (req, res) => {
   }
 });
 
-// --------------------------------------------------
+// ==================================================
 // ПЕРЕВІРКА СЕРВЕРА
-// --------------------------------------------------
+// ==================================================
 
 app.get('/api/health', (req, res) => {
   res.json({
     ok: true,
-    model: GEMINI_MODEL,
-    api: 'Interactions API'
+    primaryModel: PRIMARY_MODEL,
+    fallbackModel: FALLBACK_MODEL,
+    api: 'Gemini Interactions API'
   });
 });
 
-// --------------------------------------------------
+// ==================================================
 // ОБРОБКА ПОМИЛОК
-// --------------------------------------------------
+// ==================================================
 
 app.use((err, req, res, next) => {
-  console.error('[SERVER ERROR]', err);
+  console.error(
+    '[SERVER ERROR]',
+    err
+  );
 
   res.status(err.status || 400).json({
     error: err.message || 'Помилка сервера.'
   });
 });
 
-// --------------------------------------------------
-// ЗАПУСК
-// --------------------------------------------------
+// ==================================================
+// ЗАПУСК СЕРВЕРА
+// ==================================================
 
 app.listen(PORT, () => {
-  console.log(`Calendar planner running on port ${PORT}`);
-  console.log(`Gemini model: ${GEMINI_MODEL}`);
-  console.log('Gemini API: Interactions API');
+  console.log(
+    `Calendar planner running on port ${PORT}`
+  );
+
+  console.log(
+    `Основна модель: ${PRIMARY_MODEL}`
+  );
+
+  console.log(
+    `Резервна модель: ${FALLBACK_MODEL}`
+  );
+
+  console.log(
+    'API: Gemini Interactions API'
+  );
 });
